@@ -65,7 +65,7 @@ git clone https://github.com/keyblues/dsh-icp.git
 
 ### 安装后、更新与卸载
 
-- bundle 行 id 为 `dsh-icp`；npm 包名、Host 模块名与 Client 模块 id 为 `dsh-icp-query`；版本 `2.0.2`。
+- bundle 行 id 为 `dsh-icp`；npm 包名、Host 模块名与 Client 模块 id 为 `dsh-icp-query`；版本 `2.0.3`。
 - 首次安装、升级或修改 `client.js` 后，对话卡片需要刷新一次浏览器页面；Host 工具无需刷新。
 - 修改 `index.js` / `lib/**` 后不会自动重载：在「插件」页把 bundle 行 `dsh-icp` **禁用再启用**，或重启 DSH。
 - 卸载：在「插件」页找到本插件，点「卸载」；本地 clone 目录不会被删除。
@@ -75,7 +75,7 @@ git clone https://github.com/keyblues/dsh-icp.git
 | 项 | 要求 |
 |---|---|
 | Node.js | `>= 20` |
-| DSH | `>= 0.1.7-rc.1 < 0.3.0-0`（见 `package.json` 的 `engines.dsh`） |
+| DSH | `>= 0.1.7-rc.1 < 0.4.0-0`（见 `package.json` 的 `engines.dsh`） |
 | 平台 | macOS / Windows / Linux（纯 JS，无编译产物） |
 | 网络 | 需能直连 `hlwicpfwc.miit.gov.cn`（HTTPS） |
 | 凭据 | 无（匿名令牌仅保存在进程内存中） |
@@ -210,7 +210,7 @@ node test/live-stability.mjs    # 实网：约 9 次边界探测
 
 | 文件 | 作用 |
 |---|---|
-| `package.json` | bundle 清单：npm 包名 `dsh-icp-query`、版本 2.0.2、`engines.dsh` 与客户端声明 |
+| `package.json` | bundle 清单：npm 包名 `dsh-icp-query`、版本 2.0.3、`engines.dsh` 与客户端声明 |
 | `index.js` | Host 半：注册两个工具、归一化配置、精简输出、写入卡片元数据 |
 | `client.js` | Client 半：向 `tool.call.toolview` 注册两张官方样式卡片 |
 | `cordis.patch.yml` | 插入 `- id: dsh-icp` 的 Host 行及默认 `config` |
