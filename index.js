@@ -149,16 +149,25 @@ function recordLine(row) {
   return parts.join(' | ');
 }
 
+/** Determine whether a query result represents a blacklist lookup. */
+function isBlacklistResult(value) {
+  if (typeof value?.type === 'string' && Object.hasOwn(ICP_TYPES, value.type)) {
+    return ICP_TYPES[value.type].blacklist === true;
+  }
+  return !(value?.pageSize > 0);
+}
+
 /**
  * Render a query result as a compact, token-friendly model-facing text.
  * @param {Record<string, any>} value - tool result.
  * @returns {string} the rendered text.
  */
 function renderQuery(value) {
+  const blacklist = isBlacklistResult(value);
   const lines = [
     `ICP 备案 · ${clipLine(value.label, 40)}（${clipLine(value.type, 20)}）· ${clipLine(value.search, 200)}`,
   ];
-  if (value.pageSize > 0) {
+  if (!blacklist) {
     lines.push(
       `共 ${value.total} 条 / ${value.pages} 页 · 第 ${value.pageNum} 页（每页 ${value.pageSize} 条） · ${value.elapsedMs} ms`,
     );
@@ -178,7 +187,7 @@ function renderQuery(value) {
     if (line !== '') lines.push(`${index + 1}. ${line}`);
   });
   if (value.detailsFetched === true) lines.push('（已按官方详情接口补全 APP / 小程序 / 快应用详情。）');
-  if (value.hasNextPage === true && value.pageSize > 0) lines.push(`下一页：page_num=${value.pageNum + 1}`);
+  if (value.hasNextPage === true && !blacklist) lines.push(`下一页：page_num=${value.pageNum + 1}`);
   return lines.join('\n');
 }
 
@@ -266,7 +275,7 @@ function queryCardMeta(value) {
     rowCount: value.rowCount,
     detailsFetched: value.detailsFetched === true,
     elapsedMs: value.elapsedMs,
-    blacklist: !(value.pageSize > 0),
+    blacklist: isBlacklistResult(value),
     rows: [],
     rowsTruncated: false,
   };

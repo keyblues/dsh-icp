@@ -352,6 +352,134 @@ const headOnlyText = textOf(
 );
 check('record count is localized through the dictionary', headOnlyText.includes('1 条'));
 
+// Stateful re-render: updating props.useDisclosure closure must not go stale.
+const hookStates = [];
+const hookRefs = [];
+let stateCursor = 0;
+let refCursor = 0;
+const StatefulReact = {
+  ...ReactStub,
+  useState(initial) {
+    const idx = stateCursor++;
+    if (!(idx in hookStates)) hookStates[idx] = typeof initial === 'function' ? initial() : initial;
+    return [hookStates[idx], (next) => { hookStates[idx] = typeof next === 'function' ? next(hookStates[idx]) : next; }];
+  },
+  useRef(initial) {
+    const idx = refCursor++;
+    if (!(idx in hookRefs)) hookRefs[idx] = { current: initial };
+    return hookRefs[idx];
+  },
+};
+const statefulDocumentStub = {
+  documentElement: { lang: 'zh-CN' },
+  createElement(tag) {
+    return { tag, dataset: {}, textContent: '', remove() {} };
+  },
+  head: { appendChild() {} },
+};
+let statefulLoaded = null;
+runInNewContext(source, {
+  window: { __ModuleLoader__: { load(mod) { statefulLoaded = mod; } } },
+  document: statefulDocumentStub,
+  navigator: { language: 'zh-CN' },
+});
+const statefulPlugin = statefulLoaded.factory((name) => {
+  if (name === 'react') return StatefulReact;
+  throw new Error(`unexpected module: ${name}`);
+});
+const statefulRegistered = [];
+statefulPlugin.apply({
+  locale: ctx.locale,
+  slots: {
+    inject(_k, cb) { cb(); return () => {}; },
+    register(options, component) { statefulRegistered.push({ options, component }); return () => {}; },
+  },
+  effect(factory) { return factory(); },
+});
+const statefulQueryCard = statefulRegistered.find((entry) => entry.options.key === 'icp_query');
+function renderStateful(props) {
+  stateCursor = 0;
+  refCursor = 0;
+  return textOf(statefulQueryCard.component(props));
+}
+const firstRender = renderStateful({ ...queryProps, useDisclosure: () => ({ expanded: false, toggle() {} }) });
+const secondRender = renderStateful({ ...queryProps, useDisclosure: () => ({ expanded: true, toggle() {} }) });
+check(
+  'updated useDisclosure closure expands the card on re-render',
+  !firstRender.includes('北京百度网讯科技有限公司') && secondRender.includes('北京百度网讯科技有限公司'),
+);
+
+// Pending block carrying both `kind` and direct `argsRaw`.
+const pendingWithKindText = textOf(
+  queryCard.component({
+    phase: 'start',
+    toolName: 'icp_query',
+    block: { kind: 'call', argsRaw: '{"type":"web","search":"example.com"}' },
+    useDisclosure: () => ({ expanded: false, toggle() {} }),
+  }),
+);
+check('pending block with kind extracts direct argsRaw', pendingWithKindText.includes('web · example.com'));
+
+// Next-page hint, deduplicated heading/subtitle, whitespace unitName and filtered-empty rows.
+const nextPageText = textOf(
+  queryCard.component({
+    ...queryProps,
+    block: {
+      ...queryBlock,
+      meta: {
+        ...queryBlock.meta,
+        pageNum: 1,
+        pages: 3,
+        hasNextPage: true,
+        rows: [
+          { unitName: '唯一单位', natureName: '企业' },
+          { domain: 'ws.example', unitName: '   ' },
+        ],
+      },
+    },
+    useDisclosure: () => ({ expanded: true, toggle() {} }),
+  }),
+);
+check('query card renders next-page hint', nextPageText.includes('下一页：2'));
+check(
+  'query card avoids duplicating unitName heading and ignores whitespace-only unitName',
+  !nextPageText.includes('主办单位: 唯一单位') && !nextPageText.includes('主办单位:    ') && !nextPageText.includes('主办单位: '),
+);
+
+const blackTitleText = textOf(
+  queryCard.component({
+    ...queryProps,
+    block: {
+      ...blackBlock,
+      meta: { ...blackBlock.meta, rows: [{ title: '违规通报', blackListLevel: 1 }] },
+    },
+    useDisclosure: () => ({ expanded: true, toggle() {} }),
+  }),
+);
+check(
+  'blacklist card does not duplicate title heading in subtitle',
+  blackTitleText.includes('违规通报') && blackTitleText.split('违规通报').length === 2,
+);
+
+const filteredEmptyText = textOf(
+  queryCard.component({
+    ...queryProps,
+    block: { ...queryBlock, meta: { ...queryBlock.meta, rows: [null], rowCount: 0, message: '' } },
+    useDisclosure: () => ({ expanded: true, toggle() {} }),
+  }),
+);
+check('filtered-empty rows show no-records description', filteredEmptyText.includes('未查询到备案记录'));
+
+const errorFallbackText = textOf(
+  queryCard.component({
+    phase: 'result',
+    toolName: 'icp_query',
+    block: { kind: 'result', isError: true, content: [], error: { code: 'tool_error', message: 'Error: 回退错误信息' } },
+    useDisclosure: () => ({ expanded: true, toggle() {} }),
+  }),
+);
+check('error card falls back to block.error.message when content is empty', errorFallbackText.includes('回退错误信息'));
+
 /* ---------------------------------------------------------------- */
 /* Dispose must remove everything.                                    */
 /* ---------------------------------------------------------------- */

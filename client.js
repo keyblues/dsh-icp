@@ -180,7 +180,7 @@ window.__ModuleLoader__.load({
     /** Parse the model arguments of one tool block at any call stage. */
     function blockArgs(block) {
       if (block === null || block === undefined) return null;
-      const raw = typeof block.kind === 'string' ? block.call?.argsRaw : block.argsRaw;
+      const raw = typeof block.call?.argsRaw === 'string' ? block.call.argsRaw : block.argsRaw;
       if (typeof raw !== 'string' || raw === '') return null;
       try {
         const parsed = JSON.parse(raw);
@@ -381,7 +381,7 @@ window.__ModuleLoader__.load({
         active
           ? h(
               'span',
-              { className: 'ict_shimmerDecoration', 'aria-hidden': 'true', inert: '' },
+              { className: 'ict_shimmerDecoration', 'aria-hidden': 'true' },
               h(
                 'span',
                 { className: 'ict_shimmerSweep' },
@@ -454,22 +454,31 @@ window.__ModuleLoader__.load({
         ],
       ];
       for (const target of rows) {
-        const head = [target.domain, target.domainName, target.serviceName, target.unitName, target.title]
-          .map(scalarText)
-          .find(Boolean);
+        const headKeys = ['domain', 'domainName', 'serviceName', 'unitName', 'title'];
+        let headKey = '';
+        let head = '';
+        for (const key of headKeys) {
+          const candidate = scalarText(target[key]);
+          if (candidate !== '') {
+            headKey = key;
+            head = candidate;
+            break;
+          }
+        }
         const level = scalarText(target.blackListLevel);
+        const title = scalarText(target.title);
+        const unitName = scalarText(target.unitName);
+        const natureName = scalarText(target.natureName);
         const state = blacklist
           ? [
               level === '' ? '' : `${t('tool.level')}: ${level}`,
-              scalarText(target.title),
+              headKey === 'title' ? '' : title,
             ]
               .filter((part) => part !== '')
               .join(' · ')
           : [
-              typeof target.unitName === 'string' && target.unitName !== '' ? `${t('tool.unit')}: ${target.unitName}` : '',
-              typeof target.natureName === 'string' && target.natureName !== ''
-                ? `${t('tool.nature')}: ${target.natureName}`
-                : '',
+              headKey === 'unitName' || unitName === '' ? '' : `${t('tool.unit')}: ${unitName}`,
+              natureName === '' ? '' : `${t('tool.nature')}: ${natureName}`,
             ]
               .filter((part) => part !== '')
               .join(' · ');
@@ -480,13 +489,16 @@ window.__ModuleLoader__.load({
               { label: t('tool.serviceLicence'), value: cellValue(target.serviceLicence) },
               { label: t('tool.recordTime'), value: cellValue(target.updateRecordTime) },
             ];
-        items.push([detailHeading(head ?? '—'), state === '' ? null : detailSubtitle(state), fieldList(fields)]);
+        items.push([detailHeading(head || '—'), state === '' ? null : detailSubtitle(state), fieldList(fields)]);
       }
-      if (model.rows.length === 0 && model.rowsTruncated !== true && !model.message) {
+      if (rows.length === 0 && model.rowsTruncated !== true && !model.message) {
         items.push([detailDescription(t('tool.noRecords'))]);
       }
       if (model.rowsTruncated === true) {
         items.push([detailDescription(t('tool.rowsTruncated', { count: rows.length }))]);
+      }
+      if (!blacklist && model.hasNextPage === true && Number.isFinite(model.pageNum)) {
+        items.push([detailDescription(t('tool.nextPage', { page: model.pageNum + 1 }))]);
       }
       return [detailsCard(items)];
     }
@@ -568,25 +580,24 @@ window.__ModuleLoader__.load({
       const model = meta?.kind === (isQuery ? 'icp' : 'icp-types') ? meta : null;
       const hasDetails = model !== null && Array.isArray(isQuery ? model.rows : model.types);
 
-      // One stable disclosure Hook per mounted call: the conversation owner's
-      // Hook when it supplies one, local state otherwise.
-      const disclosureHook = React.useRef(null);
-      if (disclosureHook.current === null) {
-        disclosureHook.current =
-          typeof useDisclosure === 'function'
-            ? useDisclosure
-            : function useLocalDisclosure() {
-                const [expanded, setExpanded] = React.useState(false);
-                return { expanded, toggle: () => setExpanded((current) => !current) };
-              };
-      }
-      const disclosure = disclosureHook.current();
+      // Always invoke the latest `useDisclosure` when the host supplies one so
+      // closure-based hooks never go stale across re-renders; keep local state
+      // mounted as a stable fallback when no host hook is supplied.
+      const [useExternalDisclosure] = React.useState(() => typeof useDisclosure === 'function');
+      const [localExpanded, setLocalExpanded] = React.useState(false);
+      const externalDisclosure =
+        useExternalDisclosure && typeof useDisclosure === 'function' ? useDisclosure() : null;
+      const disclosure = externalDisclosure ?? {
+        expanded: localExpanded,
+        toggle: () => setLocalExpanded((current) => !current),
+      };
       const expandable = !preparing;
       const expanded = expandable && disclosure.expanded === true;
       // Older results may have enough metadata for the head but only text for the body.
       const needsText = !pending && !interrupted && (model === null || (expanded && !hasDetails));
       const output = needsText ? blockText(block) : '';
-      const text = failed ? output.replace(/^Error:\s*/u, '') : output;
+      const rawError = failed && output === '' ? scalarText(block?.error?.message) : output;
+      const text = failed ? rawError.replace(/^Error:\s*/u, '') : output;
       const head = React.useMemo(() => {
         if (pending || interrupted) {
           const hint = argsSummary(toolName, args);

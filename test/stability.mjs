@@ -99,16 +99,17 @@ function encodePng(width, height, pixelAt) {
 }
 
 /** Build a PNG whose IHDR claims arbitrary properties (for decoder guards). */
-function pngWithHeader({ width, height, bitDepth, colorType, interlace = 0, palette = true }) {
+function pngWithHeader({ width, height, bitDepth, colorType, filter = 0, interlace = 0, palette = true, idatPayload }) {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);
   header[8] = bitDepth;
   header[9] = colorType;
+  header[11] = filter;
   header[12] = interlace;
   const chunks = [PNG_SIGNATURE, pngChunk('IHDR', header)];
   if (palette && colorType === 3) chunks.push(pngChunk('PLTE', Buffer.alloc(3)));
-  chunks.push(pngChunk('IDAT', deflateSync(Buffer.alloc(16))), pngChunk('IEND', Buffer.alloc(0)));
+  chunks.push(pngChunk('IDAT', deflateSync(idatPayload ?? Buffer.alloc(16))), pngChunk('IEND', Buffer.alloc(0)));
   return Buffer.concat(chunks);
 }
 
@@ -690,13 +691,16 @@ await check('repeated queries: bounded state and stable success rate', async () 
 /* 6. PNG decoder and slider guards.                                  */
 /* ---------------------------------------------------------------- */
 
-await check('png guards: bad signature / bit depth / interlace / palette / size', () => {
+await check('png guards: bad signature / bit depth / filter / interlace / palette / size / bomb', () => {
   const cases = [
     ['bad signature', Buffer.from('not a png')],
     ['unsupported bit depth', pngWithHeader({ width: 2, height: 2, bitDepth: 4, colorType: 0 })],
+    ['unsupported filter method', pngWithHeader({ width: 2, height: 2, bitDepth: 8, colorType: 0, filter: 1 })],
     ['interlaced', pngWithHeader({ width: 2, height: 2, bitDepth: 8, colorType: 0, interlace: 1 })],
     ['missing palette', pngWithHeader({ width: 2, height: 2, bitDepth: 8, colorType: 3, palette: false })],
+    ['16-bit palette', pngWithHeader({ width: 2, height: 2, bitDepth: 16, colorType: 3 })],
     ['too large', pngWithHeader({ width: 5000, height: 5000, bitDepth: 8, colorType: 0 })],
+    ['1x1 zlib bomb', pngWithHeader({ width: 1, height: 1, bitDepth: 8, colorType: 0, idatPayload: Buffer.alloc(1024) })],
   ];
   for (const [label, buffer] of cases) {
     let threw = false;
@@ -730,6 +734,18 @@ await check('slider guards: tiny/degenerate inputs return ok:false', () => {
   assert(findSliderOffset(tiny, tiny).ok === false, '1x1');
   assert(findSliderOffset({ width: 0, height: 0, rgb: new Uint8Array(0) }, tiny).ok === false, 'zero');
   assert(findSliderOffset({ width: 40, height: 40, rgb: new Uint8Array(3) }, { width: 4, height: 4, rgb: new Uint8Array(3) }).ok === false, 'mismatched rgb');
+  assert(findSliderOffset({ width: 40, height: 40, rgb: new Uint8Array(0) }, { width: 20, height: 20, rgb: null }).ok === false, 'null rgb');
+});
+
+await check('slider positive: detects a top-edge notch of exact minimum height', () => {
+  const topNotch = encodePng(200, 100, (x, y) =>
+    x >= 60 && x < 80 && y >= 0 && y < 20
+      ? [255, 255, 255]
+      : [(x * 37 + y * 91) % 251, (x * 17 + y * 131) % 251, (x * 71 + y * 43) % 251],
+  );
+  const match = findSliderOffset(decodePng(SMALL_PNG), decodePng(topNotch));
+  assert(match.ok === true, `expected match, got: ${match.reason}`);
+  assert(match.offsetX === 60, `offset=${match.offsetX}, expected 60`);
 });
 
 /* ---------------------------------------------------------------- */
@@ -765,6 +781,293 @@ await check('catalog: unordered/odd config still renders all eight types', () =>
   for (const type of ['web', 'app', 'mapp', 'kapp', 'bweb', 'bapp', 'bmapp', 'bkapp']) {
     assert(text.includes(type), `missing ${type}`);
   }
+});
+
+/* ---------------------------------------------------------------- */
+/* 8. Regression checks for audit fixes.                              */
+/* ---------------------------------------------------------------- */
+
+await check('blacklist: blank blackListLevel is generic and array params yields empty', async () => {
+  const env = makeEnv();
+  let calls = 0;
+  env.override('/blackListDomain/queryByCondition', () => {
+    calls += 1;
+    if (calls === 1) return jsonResponse({ success: true, code: 200, params: { domainName: 'a.example', blackListLevel: '' } });
+    return jsonResponse({ success: true, code: 200, params: [] });
+  });
+  await withEnv(env, async () => {
+    const client = new IcpClient(FAST);
+    const first = await client.query({ type: 'bweb', search: 'a.example' });
+    assert(first.message === '已返回违法违规名单记录。', `msg=${first.message}`);
+    assert(!first.message.includes('blackListLevel=0'), 'must not misreport level 0');
+    const second = await client.query({ type: 'bweb', search: 'b.example' });
+    assert(second.rowCount === 0, `rowCount=${second.rowCount}`);
+    assert(second.message.includes('未查询到'), `msg=${second.message}`);
+  });
+});
+
+await check('regular query: pageSize=0 or blank pagination fields keep pageSize >= 1', async () => {
+  const env = makeEnv();
+  let calls = 0;
+  env.query = () => {
+    calls += 1;
+    if (calls === 1) {
+      return { success: true, code: 200, params: { pageSize: 0, pageNum: 1, pages: 1, total: 1, list: [{ domain: 'ok.example' }] } };
+    }
+    return { success: true, code: 200, params: { pageSize: '', total: '', pages: '', pageNum: '', list: [{ domain: 'ok2.example' }] } };
+  };
+  await withEnv(env, async () => {
+    const client = new IcpClient(FAST);
+    const first = await client.query({ type: 'web', search: 'ok.example', pageSize: 3 });
+    assert(first.pageSize === 3, `first pageSize=${first.pageSize}`);
+    assert(!renderQuery(first).includes('违法违规名单'), 'must not render as blacklist');
+    assert(queryCardMeta(first).blacklist === false, 'meta blacklist flag');
+    const second = await client.query({ type: 'web', search: 'ok2.example', pageSize: 3 });
+    assert(second.pageSize === 3 && second.total === 1 && second.pages === 1 && second.pageNum === 1, 'blank fallbacks');
+  });
+});
+
+await check('session cache: already-expired sign JWT is not cached for 60s', async () => {
+  const env = makeEnv({ signExpiry: () => Date.now() + 1000 });
+  await withEnv(env, async () => {
+    const client = new IcpClient(FAST);
+    await client.query({ type: 'web', search: 'baidu.com' });
+    await client.query({ type: 'web', search: 'baidu.com' });
+    assert(env.imageCount === 2, `captcha solves=${env.imageCount}`);
+  });
+});
+
+await check('session cache: session expiry is bounded by shorter token expiry', async () => {
+  const env = makeEnv({ authExpire: 5500, signExpiry: () => Date.now() + 300000 });
+  await withEnv(env, async () => {
+    const client = new IcpClient(FAST);
+    await client.query({ type: 'web', search: 'baidu.com' });
+    await delay(700);
+    await client.query({ type: 'web', search: 'baidu.com' });
+    assert(env.authCount === 2, `auth=${env.authCount}`);
+    assert(env.imageCount === 2, `captcha solves=${env.imageCount}`);
+  });
+});
+
+await check('single-flight abort isolation: caller A abort does not cancel caller B', async () => {
+  const env = makeEnv();
+  env.override('/image/getCheckImagePoint', async ({ init, env: server }) => {
+    server.imageCount += 1;
+    await delay(50);
+    if (init.signal?.aborted) throw new Error('aborted');
+    return jsonResponse({
+      code: 200,
+      params: { uuid: `uuid-${server.imageCount}`, bigImage: BIG_B64, smallImage: SMALL_B64, height: SLIDER_SIZE },
+    });
+  });
+  await withEnv(env, async () => {
+    const client = new IcpClient(FAST);
+    const controllerA = new AbortController();
+    const controllerB = new AbortController();
+    const callA = client.query({ type: 'web', search: 'a.example', signal: controllerA.signal });
+    const callB = client.query({ type: 'web', search: 'b.example', signal: controllerB.signal });
+    await delay(10);
+    controllerA.abort();
+    let errorA = null;
+    try {
+      await callA;
+    } catch (error) {
+      errorA = error;
+    }
+    const resultB = await callB;
+    assert(errorA instanceof IcpError && errorA.code === 'ABORTED', `caller A error=${errorA?.code}`);
+    assert(resultB.rowCount === 1, 'caller B succeeded');
+    assert(env.imageCount === 1, `captcha solves=${env.imageCount}`);
+  });
+});
+
+await check('single-flight abort isolation: caller B abort rejects fast while caller A finishes', async () => {
+  const env = makeEnv();
+  let releaseImage;
+  const imageGate = new Promise((resolve) => {
+    releaseImage = resolve;
+  });
+  env.override('/image/getCheckImagePoint', async ({ env: server }) => {
+    server.imageCount += 1;
+    await imageGate;
+    return jsonResponse({
+      code: 200,
+      params: { uuid: `uuid-${server.imageCount}`, bigImage: BIG_B64, smallImage: SMALL_B64, height: SLIDER_SIZE },
+    });
+  });
+  await withEnv(env, async () => {
+    const client = new IcpClient(FAST);
+    const controllerA = new AbortController();
+    const controllerB = new AbortController();
+    const callA = client.query({ type: 'web', search: 'a.example', signal: controllerA.signal });
+    const callB = client.query({ type: 'web', search: 'b.example', signal: controllerB.signal });
+    await delay(10);
+    controllerB.abort();
+    let errorB = null;
+    try {
+      await callB;
+    } catch (error) {
+      errorB = error;
+    }
+    assert(errorB instanceof IcpError && errorB.code === 'ABORTED', `caller B error=${errorB?.code}`);
+    releaseImage();
+    const resultA = await callA;
+    assert(resultA.rowCount === 1, 'caller A succeeded');
+    assert(env.imageCount === 1, `captcha solves=${env.imageCount}`);
+  });
+});
+
+await check('explicit signal: null does not throw TypeError', async () => {
+  const env = makeEnv();
+  await withEnv(env, async () => {
+    const client = new IcpClient(FAST);
+    const value = await client.query({ type: 'web', search: 'baidu.com', signal: null });
+    assert(value.rowCount === 1, `rowCount=${value.rowCount}`);
+  });
+});
+
+await check('concurrent 401 retry does not wipe a fresher session', async () => {
+  const env = makeEnv();
+  let releaseFirst401;
+  const first401Gate = new Promise((resolve) => {
+    releaseFirst401 = resolve;
+  });
+  let secondRecovered;
+  const secondRecoveredPromise = new Promise((resolve) => {
+    secondRecovered = resolve;
+  });
+  env.override('/icpAbbreviateInfo/queryByCondition', async ({ init, env: server }) => {
+    server.queryCount += 1;
+    const reqBody = JSON.parse(String(init.body));
+    const uuid = init.headers?.uuid;
+    if (uuid === 'uuid-1') {
+      if (reqBody.unitName === 'first.example') {
+        await first401Gate;
+      }
+      return jsonResponse({ success: false, code: 401, msg: '请求非法,验证码不匹配!!' });
+    }
+    if (reqBody.unitName === 'second.example') {
+      secondRecovered();
+    }
+    return jsonResponse(DEFAULT_QUERY);
+  });
+  await withEnv(env, async () => {
+    const client = new IcpClient(FAST);
+    const call1 = client.query({ type: 'web', search: 'first.example' });
+    const call2 = client.query({ type: 'web', search: 'second.example' });
+    await secondRecoveredPromise;
+    const freshSession = client.captchaSession;
+    releaseFirst401();
+    const [r1, r2] = await Promise.all([call1, call2]);
+    assert(r1.rowCount === 1 && r2.rowCount === 1, 'both recovered');
+    assert(client.captchaSession === freshSession, 'fresh session preserved');
+    assert(env.imageCount === 2, `captcha solves=${env.imageCount}`);
+    assert(env.authCount === 2, `auth=${env.authCount}`);
+  });
+});
+
+await check('oversized chunked ReadableStream cancels stream and throws RESPONSE_TOO_LARGE', async () => {
+  const env = makeEnv();
+  let cancelled = false;
+  let emitted = 0;
+  env.override('/icpAbbreviateInfo/queryByCondition', () => {
+    const chunk = new Uint8Array(1024 * 1024).fill(0x78);
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (emitted >= 6) {
+          controller.close();
+          return;
+        }
+        emitted += 1;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return new Response(stream, { status: 200 });
+  });
+  await withEnv(env, async () => {
+    const client = new IcpClient(FAST);
+    try {
+      await client.query({ type: 'web', search: 'baidu.com' });
+      assert(false, 'expected RESPONSE_TOO_LARGE');
+    } catch (error) {
+      assert(error instanceof IcpError && error.code === 'RESPONSE_TOO_LARGE', `code=${error?.code}`);
+      assert(cancelled === true, 'stream should be cancelled');
+    }
+  });
+});
+
+await check('oversized content-length cancels response body before reading', async () => {
+  const env = makeEnv();
+  let cancelled = false;
+  env.override('/icpAbbreviateInfo/queryByCondition', () => ({
+    headers: new Headers({ 'content-length': String(5 * 1024 * 1024) }),
+    body: {
+      async cancel() {
+        cancelled = true;
+      },
+    },
+  }));
+  await withEnv(env, async () => {
+    const client = new IcpClient(FAST);
+    try {
+      await client.query({ type: 'web', search: 'baidu.com' });
+      assert(false, 'expected RESPONSE_TOO_LARGE');
+    } catch (error) {
+      assert(error instanceof IcpError && error.code === 'RESPONSE_TOO_LARGE', `code=${error?.code}`);
+      assert(cancelled === true, 'body should be cancelled');
+    }
+  });
+});
+
+await check('attachDetails preserves populated fields and ignores array params', async () => {
+  const env = makeEnv();
+  let calls = 0;
+  env.query = () => ({
+    success: true,
+    code: 200,
+    params: {
+      list: [
+        { dataId: 1, serviceName: '微信', unitName: '腾讯' },
+        { dataId: 2, serviceName: 'QQ', unitName: '腾讯' },
+      ],
+      total: 2,
+      pages: 1,
+      pageNum: 1,
+      pageSize: 2,
+    },
+  });
+  env.detail = () => {
+    calls += 1;
+    if (calls === 1) return { success: true, code: 200, params: { serviceName: '', unitName: null, mainLicence: '粤B2-1' } };
+    return { success: true, code: 200, params: ['bad'] };
+  };
+  await withEnv(env, async () => {
+    const client = new IcpClient({ ...FAST, detailConcurrency: 1 });
+    const value = await client.query({ type: 'app', search: '微信' });
+    assert(value.detailsFetched === true, 'detailsFetched');
+    assert(value.rows[0].serviceName === '微信', `serviceName=${value.rows[0].serviceName}`);
+    assert(value.rows[0].unitName === '腾讯', `unitName=${value.rows[0].unitName}`);
+    assert(value.rows[0].mainLicence === '粤B2-1', `mainLicence=${value.rows[0].mainLicence}`);
+    assert(value.rows[1].serviceName === 'QQ' && value.rows[1]['0'] === undefined, 'array detail ignored');
+  });
+});
+
+await check('array rows inside params.list are dropped instead of spread into objects', async () => {
+  const env = makeEnv();
+  env.query = () => ({
+    success: true,
+    code: 200,
+    params: { list: [['bad'], { domain: 'ok.example' }], total: 2, pages: 1, pageNum: 1, pageSize: 2 },
+  });
+  await withEnv(env, async () => {
+    const client = new IcpClient(FAST);
+    const value = await client.query({ type: 'web', search: 'ok.example' });
+    assert(value.rowCount === 1, `rowCount=${value.rowCount}`);
+    assert(value.rows[0].domain === 'ok.example', `domain=${value.rows[0].domain}`);
+  });
 });
 
 /* ---------------------------------------------------------------- */

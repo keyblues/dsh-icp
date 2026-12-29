@@ -128,6 +128,7 @@ try {
   } catch (error) {
     const message = error instanceof IcpError ? `${error.code}: ${error.message}` : String(error);
     record('page_size 超上限：99 → 截断到 maxPageSize', false, message);
+    if (error instanceof IcpError && error.code === 'BLOCKED') throw error;
   } finally {
     await delay(GAP_MS);
   }

@@ -145,6 +145,21 @@ check(
 const typesMeta = typesTool.output.presentationMeta({}, types);
 check('types meta carries the catalog', typesMeta.kind === 'icp-types' && typesMeta.count === 8 && Array.isArray(typesMeta.types));
 
+const webZeroPage = { ...sample, type: 'web', pageSize: 0 };
+const webZeroText = queryTool.output.render({}, webZeroPage)[0].text;
+const webZeroMeta = queryTool.output.presentationMeta({}, webZeroPage);
+check(
+  'web result with pageSize=0 is still treated as non-blacklist',
+  !webZeroText.includes('违法违规名单') && webZeroMeta.blacklist === false,
+);
+const bwebSample = { ...sample, type: 'bweb', label: '违法违规网站', pageSize: 0, hasNextPage: false };
+const bwebText = queryTool.output.render({}, bwebSample)[0].text;
+const bwebMeta = queryTool.output.presentationMeta({}, bwebSample);
+check(
+  'bweb result is treated as blacklist',
+  bwebText.includes('违法违规名单') && bwebMeta.blacklist === true,
+);
+
 for (const effect of effects.reverse()) effect.dispose();
 check('dispose unregisters tools', registered.length === 0, String(registered.length));
 
